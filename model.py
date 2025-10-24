@@ -2,14 +2,32 @@ import pandas as pd
 import numpy as np
 import re
 import torch
+from pathlib import Path
 from torch.utils.data import Dataset
 from sklearn.model_selection import train_test_split
 from sklearn.metrics import accuracy_score, precision_recall_fscore_support
-from transformers import BertTokenizer, BertForSequenceClassification, Trainer, TrainingArguments
+from transformers import (
+    BertTokenizer,
+    BertForSequenceClassification,
+    Trainer,
+    TrainingArguments,
+)
+from transformers import DataCollatorWithPadding
 
-# ✅ Load CSV files with error handling
-data_fake = pd.read_csv('Data-set\Fake.csv', engine='python', on_bad_lines='warn')
-data_true = pd.read_csv('Data-set\True.csv', engine='python', on_bad_lines='warn')
+# ✅ Load CSV files with cross-platform path handling
+base_dir = Path(__file__).resolve().parent
+data_dir = base_dir / "Data-set"
+fake_csv_path = data_dir / "Fake.csv"
+true_csv_path = data_dir / "True.csv"
+
+if not fake_csv_path.exists() or not true_csv_path.exists():
+    raise FileNotFoundError(
+        f"Expected dataset files at '{fake_csv_path}' and '{true_csv_path}'."
+    )
+
+# Use default (C) engine for performance; keep bad-line handling
+data_fake = pd.read_csv(fake_csv_path, on_bad_lines='warn')
+data_true = pd.read_csv(true_csv_path, on_bad_lines='warn')
 
 # ✅ Label and concat
 data_fake['label'] = 0
@@ -44,23 +62,32 @@ train_texts, test_texts, train_labels, test_labels = train_test_split(
     random_state=42
 )
 
-# ✅ Tokenization
+# ✅ Tokenization (defer padding to collator for per-batch efficiency)
 tokenizer = BertTokenizer.from_pretrained('bert-base-uncased')
-train_encodings = tokenizer(train_texts, truncation=True, padding=True, max_length=512)
-val_encodings = tokenizer(test_texts, truncation=True, padding=True, max_length=512)
+train_encodings = tokenizer(train_texts, truncation=True, padding=False, max_length=512)
+val_encodings = tokenizer(test_texts, truncation=True, padding=False, max_length=512)
+
+# Use dynamic padding at batch time to avoid padding entire dataset to max length
+data_collator = DataCollatorWithPadding(
+    tokenizer=tokenizer,
+    pad_to_multiple_of=8 if torch.cuda.is_available() else None,
+)
 
 # ✅ Dataset class
 class NewsDataset(Dataset):
     def __init__(self, encodings, labels):
         self.encodings = encodings
         self.labels = labels
+
     def __len__(self):
         return len(self.labels)
+
     def __getitem__(self, idx):
+        # Return raw lists/ints; DataCollatorWithPadding will handle padding and tensorization
         return {
-            'input_ids': torch.tensor(self.encodings['input_ids'][idx], dtype=torch.long),
-            'attention_mask': torch.tensor(self.encodings['attention_mask'][idx], dtype=torch.long),
-            'labels': torch.tensor(self.labels[idx], dtype=torch.long)
+            'input_ids': self.encodings['input_ids'][idx],
+            'attention_mask': self.encodings['attention_mask'][idx],
+            'labels': int(self.labels[idx]),
         }
 
 train_dataset = NewsDataset(train_encodings, train_labels)
@@ -69,17 +96,29 @@ val_dataset = NewsDataset(val_encodings, test_labels)
 # ✅ Load model
 model = BertForSequenceClassification.from_pretrained('bert-base-uncased', num_labels=2)
 
-# ✅ Metrics
-def compute_metrics(pred):
-    logits, labels = pred
+# ✅ Metrics (robust to different HF Trainer eval output shapes)
+def compute_metrics(eval_pred):
+    # Hugging Face may pass a tuple or an EvalPrediction object
+    if isinstance(eval_pred, tuple):
+        logits, labels = eval_pred
+    else:
+        logits = getattr(eval_pred, 'predictions', None)
+        labels = getattr(eval_pred, 'label_ids', None)
+
+    # Some models return a tuple for predictions (e.g., with logits as first element)
+    if isinstance(logits, tuple):
+        logits = logits[0]
+
     preds = np.argmax(logits, axis=1)
-    precision, recall, f1, _ = precision_recall_fscore_support(labels, preds, average='binary')
+    precision, recall, f1, _ = precision_recall_fscore_support(
+        labels, preds, average='binary', zero_division=0
+    )
     acc = accuracy_score(labels, preds)
     return {
         'accuracy': acc,
         'f1': f1,
         'precision': precision,
-        'recall': recall
+        'recall': recall,
     }
 
 # ✅ Training arguments
@@ -105,7 +144,8 @@ trainer = Trainer(
     args=training_args,
     train_dataset=train_dataset,
     eval_dataset=val_dataset,
-    compute_metrics=compute_metrics
+    compute_metrics=compute_metrics,
+    data_collator=data_collator,
 )
 
 # ✅ Train and save
