@@ -2,14 +2,15 @@ import pandas as pd
 import numpy as np
 import re
 import torch
+import os
 from torch.utils.data import Dataset
 from sklearn.model_selection import train_test_split
 from sklearn.metrics import accuracy_score, precision_recall_fscore_support
 from transformers import BertTokenizer, BertForSequenceClassification, Trainer, TrainingArguments
 
 # ✅ Load CSV files with error handling
-data_fake = pd.read_csv('Data-set\Fake.csv', engine='python', on_bad_lines='warn')
-data_true = pd.read_csv('Data-set\True.csv', engine='python', on_bad_lines='warn')
+data_fake = pd.read_csv(os.path.join('Data-set', 'Fake.csv'), engine='python', on_bad_lines='warn')
+data_true = pd.read_csv(os.path.join('Data-set', 'True.csv'), engine='python', on_bad_lines='warn')
 
 # ✅ Label and concat
 data_fake['label'] = 0
@@ -30,10 +31,21 @@ def clean_text(text):
 
 df['text'] = df['text'].apply(clean_text)
 
+# ✅ Validate dataset after cleaning
+if len(df) == 0:
+    raise ValueError("Dataset is empty after cleaning. Check your data files and cleaning function.")
+
 # ✅ Balance dataset
 fake = df[df['label'] == 0]
 real = df[df['label'] == 1]
+
+if len(fake) == 0 or len(real) == 0:
+    raise ValueError("Dataset is missing one or both classes after cleaning. Check your data files.")
+
 min_len = min(len(fake), len(real))
+if min_len < 10:
+    raise ValueError(f"Dataset has insufficient samples for training. Minimum required: 10, found: {min_len}")
+
 df_balanced = pd.concat([fake.sample(min_len, random_state=42), real.sample(min_len, random_state=42)]).sample(frac=1).reset_index(drop=True)
 
 # ✅ Split data
@@ -54,13 +66,19 @@ class NewsDataset(Dataset):
     def __init__(self, encodings, labels):
         self.encodings = encodings
         self.labels = labels
+        # Pre-convert to tensors for better performance
+        self.input_ids = torch.tensor(encodings['input_ids'], dtype=torch.long)
+        self.attention_mask = torch.tensor(encodings['attention_mask'], dtype=torch.long)
+        self.labels_tensor = torch.tensor(labels, dtype=torch.long)
+    
     def __len__(self):
         return len(self.labels)
+    
     def __getitem__(self, idx):
         return {
-            'input_ids': torch.tensor(self.encodings['input_ids'][idx], dtype=torch.long),
-            'attention_mask': torch.tensor(self.encodings['attention_mask'][idx], dtype=torch.long),
-            'labels': torch.tensor(self.labels[idx], dtype=torch.long)
+            'input_ids': self.input_ids[idx],
+            'attention_mask': self.attention_mask[idx],
+            'labels': self.labels_tensor[idx]
         }
 
 train_dataset = NewsDataset(train_encodings, train_labels)
